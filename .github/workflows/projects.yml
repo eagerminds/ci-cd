@@ -1,0 +1,232 @@
+# Reusable pipeline of a repository that produces several projects (workflow_call):
+# generated libraries, or the projects of a monorepo.
+#
+#   prepare   checkout; the check command; the prepare command, which writes
+#             the manifest .cicd/projects.json; in pull requests, the comment
+#             and the required approvals of the files it leaves
+#   project   project.yml for each project of the manifest, in parallel: test,
+#             package and, in pushes to the default branch and in tags,
+#             publish and the deploys given in deploy
+#
+# Manifest (written by the prepare command):
+#
+#   { "projects": [
+#     { "name": "java-client", "dir": "build/generated/java-client", "version": "2.1.0-dev.7" },
+#     { "name": "docs", "dir": "build/generated/docs", "publish": false,
+#       "image": "node:26", "env": { "CICD_STATIC_DIR": "dist" } } ] }
+#
+#   name, dir   required: a name of letters, digits, . _ -; a directory of the repository
+#   version     CICD_VERSION of the project (default: computed by the toolkit)
+#   image       runner image (default: auto, from the .tool-versions of the project)
+#   env         more variables of the toolkit for the project
+#   publish     false: never published (default: true)
+#
+# Pull request reviews (on: pull_request_review) only check the approvals again.
+#
+#   jobs:
+#     pipeline:
+#       uses: eagerminds/ci-cd/.github/workflows/projects.yml@v1
+#       with:
+#         prepare: npm ci && npm run generate
+#         deploy: |
+#           docs: github-pages
+#       secrets: inherit
+#
+# Permissions: those of project.yml, plus pull-requests: write for the comment.
+name: projects
+
+on:
+  workflow_call:
+    inputs:
+      check:
+        description: Command that checks the repository before preparing the projects (e.g. npm ci && npm test)
+        type: string
+        default: ''
+      prepare:
+        description: Command that leaves the projects and the manifest (e.g. npm ci && npm run generate)
+        type: string
+        required: true
+      manifest:
+        description: Manifest of the projects, written by the prepare command
+        type: string
+        default: .cicd/projects.json
+      image:
+        description: Runner image of check and prepare (auto, node:26...)
+        type: string
+        default: auto
+      pr-comment-file:
+        description: Pull requests - Markdown file left by prepare, kept as a comment of the pull request
+        type: string
+        default: ''
+      approvals-file:
+        description: Pull requests - JSON file left by prepare with the approvals required (cicd pr approvals)
+        type: string
+        default: ''
+      publish-args:
+        description: Options of cicd publish for every project (e.g. --provenance)
+        type: string
+        default: ''
+      deploy:
+        description: 'Deploys, one per line: <project>: <cicd deploy target and options> (e.g. docs: github-pages)'
+        type: string
+        default: ''
+      deploy-environment:
+        description: GitHub environment of the deploys
+        type: string
+        default: ''
+      runs-on:
+        description: Runner
+        type: string
+        default: ubuntu-latest
+    # Optional. secrets: inherit passes them from the same organization; from
+    # another one, the caller passes them by name. project.yml receives the first two.
+    secrets:
+      SONAR_TOKEN:
+        description: Token of SonarQube/SonarCloud (sonar)
+        required: false
+      NPM_TOKEN:
+        description: Token of npmjs (publish npmjs)
+        required: false
+      CICD_APPROVALS_TOKEN:
+        description: Token that reads the members of the teams (pr approvals, read:org)
+        required: false
+
+jobs:
+  prepare:
+    runs-on: ${{ inputs.runs-on }}
+    outputs:
+      projects: ${{ steps.manifest.outputs.projects }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check
+        if: inputs.check != '' && github.event_name != 'pull_request_review'
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_TEST_COMMAND: ${{ inputs.check }}
+        with:
+          image: ${{ inputs.image }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.CICD_AWS_REGION }}
+          run: test
+      - name: Prepare the projects
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_BUILD_COMMAND: ${{ inputs.prepare }}
+        with:
+          image: ${{ inputs.image }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.CICD_AWS_REGION }}
+          run: build
+      # Also when check or prepare failed: the report says why.
+      - name: Comment on the pull request
+        if: >-
+          !cancelled() && github.event_name == 'pull_request' &&
+          inputs.pr-comment-file != '' && hashFiles(inputs.pr-comment-file) != ''
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_PR_COMMENT_FILE: ${{ inputs.pr-comment-file }}
+        with:
+          image: base
+          toolkit-ref: ${{ job.workflow_ref }}
+          cache: 'false'
+          run: pr comment
+      - name: Required approvals
+        if: startsWith(github.event_name, 'pull_request') && inputs.approvals-file != ''
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_PR_APPROVERS_FILE: ${{ inputs.approvals-file }}
+          CICD_APPROVALS_TOKEN: ${{ secrets.CICD_APPROVALS_TOKEN }}
+        with:
+          image: base
+          toolkit-ref: ${{ job.workflow_ref }}
+          cache: 'false'
+          run: pr approvals
+      - name: Projects of the manifest
+        id: manifest
+        if: github.event_name != 'pull_request_review'
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+          DEPLOYS: ${{ inputs.deploy }}
+        run: |
+          set -euo pipefail
+          [[ -f "$MANIFEST" ]] || { echo "::error::The prepare command left no manifest ${MANIFEST}"; exit 2; }
+          deploy="{}"
+          while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+            [[ "$line" =~ ^[[:space:]]*([A-Za-z0-9._-]+)[[:space:]]*:[[:space:]]*([^[:space:]].*)$ ]] \
+              || { echo "::error::Invalid line of deploy (expected <project>: <target> [options]): ${line}"; exit 2; }
+            target="${BASH_REMATCH[2]}"
+            target="${target%"${target##*[![:space:]]}"}"
+            deploy="$(jq -c --arg name "${BASH_REMATCH[1]}" --arg target "$target" '. + {($name): $target}' <<< "$deploy")"
+          done <<< "$DEPLOYS"
+          projects="$(jq -c --argjson deploy "$deploy" '
+            if (.projects | type) != "array" then error("projects must be an array") else . end
+            | [.projects[] | {
+                name: (.name // error("a project without name")),
+                dir: (.dir // error("project \(.name) without dir")),
+                version: (.version // ""),
+                image: (.image // "auto"),
+                env: ((.env // {}) | tojson),
+                publish: (if .publish == null then true else .publish == true end),
+                deploy: ($deploy[.name] // "")
+              }]' "$MANIFEST")" || { echo "::error::Invalid manifest ${MANIFEST}"; exit 2; }
+          jq -e 'map(.name) | length == (unique | length)' <<< "$projects" >/dev/null \
+            || { echo "::error::Duplicated project names in ${MANIFEST}"; exit 2; }
+          while IFS=$'\t' read -r name dir; do
+            [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid project name '${name}'"; exit 2; }
+            [[ "$dir" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "/${dir}/" != */../* ]] \
+              || { echo "::error::Project ${name}: '${dir}' is not a directory of the repository"; exit 2; }
+            [[ -d "$dir" ]] || { echo "::error::Project ${name}: ${dir} does not exist"; exit 2; }
+          done < <(jq -r '.[] | [.name, .dir] | @tsv' <<< "$projects")
+          unknown="$(jq -r --argjson deploy "$deploy" '($deploy | keys) - map(.name) | join(", ")' <<< "$projects")"
+          [[ -z "$unknown" ]] || { echo "::error::deploy names projects that are not in the manifest: ${unknown}"; exit 2; }
+          # The projects at the root of the repository: the common ancestor of the paths of the
+          # artifact, so that it keeps the layout of the repository wherever the manifest is. Not in
+          # .cicd/, which the container of prepare may have created as another user.
+          jq . <<< "$projects" > .cicd-projects.json
+          {
+            echo "projects=${projects}"
+            echo "paths<<EOF_PATHS"
+            echo .cicd-projects.json
+            echo "$MANIFEST"
+            jq -r '.[].dir' <<< "$projects"
+            echo "EOF_PATHS"
+          } >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "  \(.name)  \(.dir)  \(.image)\(if .publish then "" else "  (not published)" end)\(if .deploy != "" then "  deploy: \(.deploy)" else "" end)"' <<< "$projects"
+      - if: steps.manifest.outputs.projects != '' && steps.manifest.outputs.projects != '[]'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cicd-projects
+          path: ${{ steps.manifest.outputs.paths }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  project:
+    name: ${{ matrix.project.name }}
+    needs: prepare
+    if: needs.prepare.outputs.projects != '' && needs.prepare.outputs.projects != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.prepare.outputs.projects) }}
+    uses: ./.github/workflows/project.yml
+    with:
+      name: ${{ matrix.project.name }}
+      project-dir: ${{ matrix.project.dir }}
+      image: ${{ matrix.project.image }}
+      source-artifact: cicd-projects
+      version: ${{ matrix.project.version }}
+      env: ${{ matrix.project.env }}
+      publish: ${{ matrix.project.publish }}
+      publish-args: ${{ inputs.publish-args }}
+      deploy: ${{ matrix.project.deploy }}
+      environment: ${{ inputs.deploy-environment }}
+      runs-on: ${{ inputs.runs-on }}
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -1,0 +1,105 @@
+# Release of a project with `cicd release`: final version, tag vX.Y.Z and next
+# development version, pushed to the branch. The tag triggers the pipeline that
+# publishes the release (project.yml or projects.yml in on: push: tags).
+#
+# Reusable (workflow_call), from a manually triggered workflow of the project:
+#
+#   on:
+#     workflow_dispatch:
+#       inputs:
+#         increment: { type: choice, options: [patch, minor, major], default: patch }
+#   jobs:
+#     release:
+#       uses: eagerminds/ci-cd/.github/workflows/release.yml@v1
+#       with:
+#         increment: ${{ inputs.increment }}
+#       secrets: inherit
+#
+# A tag pushed with GITHUB_TOKEN does not trigger workflows, and a protected
+# branch rejects its pushes: the release pushes with a token of the GitHub App
+# in the secrets RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY (organization or
+# repository) when they exist, else with GITHUB_TOKEN.
+#
+# This repository releases the toolkit with it too (workflow_dispatch): its
+# tag triggers images.yml, which publishes the images and then moves the major
+# tag (v1) to the release, so `@v1` never points to images not published yet.
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      increment:
+        description: Part of the version to increment (major, minor, patch)
+        type: string
+        default: patch
+      project-dir:
+        description: Directory of the project in the repository
+        type: string
+        default: .
+      image:
+        description: Runner image (auto, java:25, node:26, base...)
+        type: string
+        default: auto
+      args:
+        description: More options of cicd release (e.g. --changelog)
+        type: string
+        default: ''
+      runs-on:
+        description: Runner
+        type: string
+        default: ubuntu-latest
+    outputs:
+      version:
+        description: Version released
+        value: ${{ jobs.release.outputs.version }}
+    # Optional: without them, the push uses GITHUB_TOKEN. secrets: inherit
+    # passes them from the same organization; from another one, the caller
+    # passes them by name.
+    secrets:
+      RELEASE_APP_ID:
+        description: Id of the GitHub App that pushes the release
+        required: false
+      RELEASE_APP_PRIVATE_KEY:
+        description: Private key of that GitHub App
+        required: false
+  workflow_dispatch:
+    inputs:
+      increment:
+        description: Part of the version to increment
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: write    # the push, without the GitHub App
+
+jobs:
+  release:
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    env:
+      HAS_APP: ${{ secrets.RELEASE_APP_ID != '' && secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app
+        if: env.HAS_APP == 'true'
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        id: release
+        env:
+          CICD_GIT_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          # workflow_dispatch (this repository): no inputs, the base image.
+          image: ${{ inputs.image || 'base' }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          project-dir: ${{ inputs.project-dir || '.' }}
+          cache: 'false'
+          run: release --increment ${{ inputs.increment }} ${{ inputs.args }}

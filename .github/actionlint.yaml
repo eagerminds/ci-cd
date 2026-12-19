@@ -1,0 +1,12 @@
+# GitHub-hosted runner labels newer than the actionlint of dev.Dockerfile.
+self-hosted-runner:
+  labels:
+    - macos-26
+    - ubuntu-26.04-arm
+
+# job.workflow_ref (September 2026: the reference of the reusable workflow that
+# defines the job) is newer than it too.
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      - 'property "workflow_ref" is not defined in object type \{container: '

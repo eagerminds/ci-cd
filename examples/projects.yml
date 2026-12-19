@@ -1,0 +1,51 @@
+# =============================================================================
+# Ejemplo: repositorio que produce varios proyectos con projects.yml
+# (.github/workflows/ci-cd.yml): librerías generadas a partir de un contrato,
+# un portal de documentación y el propio contrato.
+#
+# El comando prepare deja los proyectos y el manifiesto .cicd/projects.json:
+#
+#   { "projects": [
+#     { "name": "java-client", "dir": "build/generated/java-client", "version": "2.1.0-dev.7" },
+#     { "name": "typescript-client", "dir": "build/generated/typescript-client",
+#       "env": { "CICD_NODE_PUBLISH_DIR": "dist" } },
+#     { "name": "docs", "dir": "build/generated/docs", "publish": false } ] }
+#
+# Cada proyecto lleva su .tool-versions (java 25, nodejs 26...) y pasa por
+# project.yml en paralelo, en su imagen: test y package siempre; publish en
+# main y en los tags, en el destino de su ecosistema (CICD_PUBLISH_*); y el
+# despliegue que diga deploy.
+#
+# En las pull requests, el comentario con el informe que deja prepare y las
+# aprobaciones requeridas; una revisión (pull_request_review) solo vuelve a
+# comprobar las aprobaciones.
+# =============================================================================
+name: ci-cd
+
+on:
+  pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  pull-requests: write   # comentario de la pull request
+  pages: write           # deploy github-pages
+
+jobs:
+  pipeline:
+    uses: eagerminds/ci-cd/.github/workflows/projects.yml@v1
+    with:
+      check: npm ci && npm run check
+      prepare: npm ci && npm run generate
+      pr-comment-file: build/report/compatibility.md
+      approvals-file: build/report/approvals.json
+      deploy: |
+        docs: github-pages
+      deploy-environment: api-docs
+    secrets: inherit

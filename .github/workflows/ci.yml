@@ -1,0 +1,73 @@
+# CI of this repository: everything runs in the development container
+# (compose.yaml), the same as locally.
+#
+#   pull requests and main  make check (shellcheck, tests, chart, actionlint),
+#                           and the cicd action end to end with the base image
+#                           built from this commit.
+#
+# A push to main that only changes the release files or the documentation (the
+# version commit of `cicd release`, a typo in docs/) runs nothing: that code was
+# already checked. Pull requests always run, so required checks always report.
+# Keep paths-ignore the same as in images.yml.
+#
+# Cache: the development container comes from the GitHub Actions cache
+# (.github/actions/dev-container) and the base image from the one published in
+# GHCR (inline cache): only the layers this commit changes are built.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore: [VERSION, CHANGELOG.md, README.md, SECURITY.md, 'docs/**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/dev-container
+      - name: make check
+        run: docker compose run --rm -T dev make check
+
+  action:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read   # the published base image, as cache
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      # Without access (a pull request from a fork) the build only loses the cache.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        continue-on-error: true
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # On the runner, not in the development container: it uses the builder and
+      # the login above.
+      - name: Build the base image of this commit
+        run: scripts/build-images.sh --filter base --registry cicd-local --cache-registry ghcr.io/eagerminds
+      - name: cicd info through the action
+        uses: ./actions/cicd
+        with:
+          image: cicd-local/cicd-base:dev
+          run: info
+          cache: 'false'
+      - name: cicd version through the action
+        id: version
+        uses: ./actions/cicd
+        with:
+          image: cicd-local/cicd-base:dev
+          run: version
+          cache: 'false'
+      - name: The action exposes the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "version=${VERSION}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]

@@ -1,0 +1,6 @@
+.cicd/
+*.cicdbak
+.DS_Store
+.idea/
+.vscode/
+build/

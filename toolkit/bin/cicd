@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+# cicd - corporate CI/CD operations, the same in CI (GitHub Actions) and locally.
+#
+#   cicd [global options] <operation> [target] [options]
+#
+# Runs inside the cicd runner images (ghcr.io/eagerminds/cicd-<tech>), which
+# bring bash, the toolchain and every tool it needs: use the images (directly
+# or through the eagerminds/ci-cd/actions/cicd action), never a local copy.
+# The only exception is the native mode of the action (`image: native`), which
+# runs the toolkit of the action's version on the runner, for toolchains that
+# cannot run in a container (Xcode on macOS).
+# -----------------------------------------------------------------------------
+set -Eeuo pipefail
+
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+  echo "cicd requires bash >= 4.4 (found ${BASH_VERSION})" >&2
+  exit 3
+fi
+
+_self="${BASH_SOURCE[0]}"
+while [[ -L "$_self" ]]; do
+  _dir="$(cd "$(dirname "$_self")" && pwd)"
+  _self="$(readlink "$_self")"
+  [[ "$_self" = /* ]] || _self="$_dir/$_self"
+done
+CICD_HOME="$(cd "$(dirname "$_self")/.." && pwd)"
+export CICD_HOME
+unset _self _dir
+
+for _v in "$CICD_HOME/VERSION" "$CICD_HOME/../VERSION"; do
+  if [[ -f "$_v" ]]; then CICD_VERSION_TOOLKIT="$(tr -d '[:space:]' < "$_v")"; break; fi
+done
+CICD_VERSION_TOOLKIT="${CICD_VERSION_TOOLKIT:-0.0.0-dev}"
+export CICD_VERSION_TOOLKIT
+unset _v
+
+readonly CICD_OPERATIONS="info version build test sonar package install publish deploy rollback release pr"
+
+# shellcheck source=../lib/core.sh
+source "$CICD_HOME/lib/core.sh"
+for _lib in cli context version aws git github-api pull-request codeartifact sonar apple tech deploy-params; do
+  # shellcheck disable=SC1090
+  source "$CICD_HOME/lib/${_lib}.sh"
+done
+for _lib in "$CICD_HOME"/lib/targets/*.sh; do
+  # shellcheck disable=SC1090
+  source "$_lib"
+done
+unset _lib
+
+usage() {
+  cat <<EOF
+cicd v${CICD_VERSION_TOOLKIT} - corporate CI/CD operations
+
+Usage: cicd [global options] <operation> [target] [options]
+
+Operations:
+  info                     Show context, detected technology and tool versions
+  version                  Print the computed project/artifact version
+  build                    Compile the project
+  test                     Run the test suite (JUnit reports in test-results/ or the tool's folder)
+  sonar                    Quality analysis with SonarQube/SonarCloud (+ quality gate)
+  package [docker|zip]     Build the artifact (JAR/WAR, static site, zip, NuGet, npm, Docker image)
+  install                  Install the library in the local repository of its ecosystem (this machine)
+  publish [target]         Publish the artifact: github | npmjs | codeartifact | s3 | ghcr | ecr,
+                           or the destination of its ecosystem (CICD_PUBLISH_<ECOSYSTEM>)
+  deploy <target>          Deploy: eks | ecs | ec2 | s3 | lambda | github-pages
+  rollback <target>        Roll back a deployment: eks | ecs | ec2 | s3 | lambda | github-pages
+  release                  Create a release: final version, tag, next development version
+  pr <comment|approvals>   Pull requests: comment kept up to date, required approvals
+
+Global options:
+  -C, --project-dir DIR    Project directory inside the repository (monorepos)  [CICD_PROJECT_DIR]
+      --tech NAME          Force technology: ${CICD_TECHS// /, }  [CICD_TECH]
+      --dry-run            Show external changes without applying them  [CICD_DRY_RUN]
+      --debug              Verbose logging  [CICD_DEBUG]
+  -v, --version            Print the toolkit version
+  -h, --help               Show this help ('cicd <operation> --help' for details)
+
+Documentation: https://github.com/eagerminds/ci-cd (README.md and docs/).
+EOF
+}
+
+_on_exit() {
+  local code=$?
+  trap - EXIT
+  set +e
+  if [[ -n "${CICD_OP:-}" && "${OP_REPORT:-true}" == true && -n "${CICD_REPORTS_DIR:-}" ]]; then
+    local status=success
+    (( code == 0 )) || status=failure
+    report_write "$status" "$code"
+    local elapsed=$(( $(date +%s) - CICD_STARTED_EPOCH ))
+    if (( code == 0 )); then
+      log_success "✔ cicd ${CICD_OP}${CICD_TARGET:+ ${CICD_TARGET}} completed in ${elapsed}s"
+      provider_call summary "- ✅ \`cicd ${CICD_OP}${CICD_TARGET:+ ${CICD_TARGET}}\` ${CICD_ARTIFACT_VERSION:+(${CICD_ARTIFACT_VERSION}) }in ${elapsed}s"
+    else
+      log_error "✘ cicd ${CICD_OP}${CICD_TARGET:+ ${CICD_TARGET}} failed (exit ${code}) after ${elapsed}s"
+      provider_call summary "- ❌ \`cicd ${CICD_OP}${CICD_TARGET:+ ${CICD_TARGET}}\` failed (exit ${code}) after ${elapsed}s"
+    fi
+    log_debug "Report: ${CICD_REPORT_FILE:-}"
+  fi
+  cleanup_tmp
+  exit "$code"
+}
+
+main() {
+  while (($#)); do
+    case "$1" in
+      -C|--project-dir) [[ $# -ge 2 ]] || die_usage "$1 requires a value"; export CICD_PROJECT_DIR="$2"; shift 2 ;;
+      --project-dir=*) export CICD_PROJECT_DIR="${1#*=}"; shift ;;
+      --tech) [[ $# -ge 2 ]] || die_usage "--tech requires a value"; export CICD_TECH="$2"; shift 2 ;;
+      --tech=*) export CICD_TECH="${1#*=}"; shift ;;
+      --dry-run) export CICD_DRY_RUN=true; shift ;;
+      --debug) export CICD_DEBUG=true; shift ;;
+      -v|--version) echo "$CICD_VERSION_TOOLKIT"; exit 0 ;;
+      -h|--help|help) usage; exit 0 ;;
+      -*) die_usage "Unknown global option: $1" ;;
+      *) break ;;
+    esac
+  done
+
+  (($#)) || { usage; exit "$E_USAGE"; }
+  local op="$1"
+  shift
+  [[ " $CICD_OPERATIONS " == *" $op "* ]] || die_usage "Unknown operation '${op}'. Run 'cicd --help'."
+
+  CICD_OP="$op"
+  CICD_TARGET=""
+  OP_REPORT=true
+  OP_BANNER=true
+  CICD_STARTED_EPOCH="$(date +%s)"
+  CICD_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  export CICD_OP
+
+  tmp_init
+  # shellcheck disable=SC1090
+  source "$CICD_HOME/ops/${op}.sh"
+
+  # No `set -x`: xtrace would print secrets. --debug only enables log_debug.
+  trap _on_err ERR
+  trap _on_exit EXIT
+  op_main "$@"
+}
+
+main "$@"

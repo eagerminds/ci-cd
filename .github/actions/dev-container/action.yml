@@ -1,0 +1,20 @@
+# Builds the image of the development container (compose.yaml, dev.Dockerfile)
+# with the GitHub Actions cache, so `docker compose run dev …` finds it and does
+# not build it in every job. The image is small and changes rarely, so the
+# cache of GitHub Actions (10 GB per repository) is enough; the runner images
+# use the registry instead (scripts/build-images.sh).
+name: Development container
+description: Builds eagerminds-ci-cd-dev (compose.yaml) with the GitHub Actions cache.
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@v4
+    - uses: docker/build-push-action@v7
+      with:
+        context: .
+        file: dev.Dockerfile
+        # The image name of compose.yaml.
+        tags: eagerminds-ci-cd-dev
+        load: true
+        cache-from: type=gha,scope=dev-container
+        cache-to: type=gha,scope=dev-container,mode=max

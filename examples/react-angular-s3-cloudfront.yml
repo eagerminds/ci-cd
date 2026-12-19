@@ -1,0 +1,109 @@
+# =============================================================================
+# Ejemplo: SPA (React / Angular / Vue) -> S3 + CloudFront
+#   (.github/workflows/ci-cd.yml del proyecto)
+#
+# Angular con Karma necesita Chromium: usa la imagen node:26-browsers.
+# `cicd package` detecta la salida (dist/<app>/browser, dist, build, out) y la
+# deja en .cicd/artifacts/static/.
+#
+# Entornos staging y production: CICD_AWS_ROLE_ARN, CICD_S3_BUCKET,
+#   CICD_CLOUDFRONT_DISTRIBUTION_ID, CICD_S3_RELEASES_URI
+#   (p. ej. s3://eagerminds-web-releases/mi-app -> habilita el rollback)
+# =============================================================================
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operación manual
+        type: choice
+        options: [release, rollback-production]
+
+permissions:
+  contents: read
+
+env:
+  CICD_AWS_REGION: ${{ vars.CICD_AWS_REGION }}
+
+jobs:
+  verify:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'node:26-browsers', run: test }       # npm run test:ci (o test) con CI=true
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with: { image: 'node:26-browsers', run: sonar }      # usa coverage/lcov.info si existe
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'node:26-browsers', run: package }    # npm run build -> .cicd/artifacts/static
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd, path: .cicd/, include-hidden-files: true }
+
+  deploy:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cicd, path: .cicd }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_S3_BUCKET: ${{ vars.CICD_S3_BUCKET }}
+          CICD_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CICD_CLOUDFRONT_DISTRIBUTION_ID }}
+          CICD_S3_RELEASES_URI: ${{ vars.CICD_S3_RELEASES_URI }}
+        with:
+          run: deploy s3
+          environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_GIT_TOKEN: ${{ steps.app.outputs.token }}
+        with: { image: 'node:26', run: release --increment minor }
+
+  rollback-production:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-production'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_S3_BUCKET: ${{ vars.CICD_S3_BUCKET }}
+          CICD_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CICD_CLOUDFRONT_DISTRIBUTION_ID }}
+          CICD_S3_RELEASES_URI: ${{ vars.CICD_S3_RELEASES_URI }}
+        with:
+          run: rollback s3
+          environment: production
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}

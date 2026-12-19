@@ -1,0 +1,57 @@
+# =============================================================================
+# Ejemplo: cualquier proyecto con el workflow reutilizable project.yml
+# (.github/workflows/ci-cd.yml del proyecto)
+#
+#   pull request   test + package
+#   main           + publish de la versión de desarrollo (1.4.1-dev.57; 1.4.0-SNAPSHOT en Maven)
+#   tag v*         + publish de la release
+#   main y tags    + deploy (opcional) en su environment
+#
+# La imagen sale del .tool-versions del proyecto (p. ej. "java 25" o "nodejs 26").
+# El destino de publish, de la variable de su ecosistema (organización o repositorio):
+#   CICD_PUBLISH_MAVEN, _NPM, _NUGET: github por defecto (GitHub Packages)
+#   CICD_PUBLISH_COMPOSER, _PYTHON, _SWIFT, _GENERIC: sin publicar por defecto
+#   p. ej. CICD_PUBLISH_NPM=npmjs (secreto NPM_TOKEN), CICD_PUBLISH_MAVEN=codeartifact
+#   (variables CICD_CODEARTIFACT_DOMAIN y CICD_CODEARTIFACT_REPOSITORY, rol CICD_BUILD_ROLE_ARN)
+# Las releases, con el workflow release del final de este fichero.
+# =============================================================================
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read       # write si se publica en la GitHub Release (Swift, Python, PHP...)
+  packages: write      # GitHub Packages
+  id-token: write      # AWS con OIDC (CodeArtifact, despliegues) y npm --provenance
+
+jobs:
+  pipeline:
+    uses: eagerminds/ci-cd/.github/workflows/project.yml@v1
+    with:
+      sonar: true                       # vars.SONAR_HOST_URL y secrets.SONAR_TOKEN
+      # Una web: el sitio estático en S3 + CloudFront del environment (sus variables
+      # CICD_AWS_ROLE_ARN, CICD_S3_BUCKET y CICD_CLOUDFRONT_DISTRIBUTION_ID).
+      # deploy: s3
+      # environment: staging
+    secrets: inherit
+
+# -----------------------------------------------------------------------------
+# .github/workflows/release.yml del proyecto: release manual sobre main. El tag
+# que crea dispara el workflow de arriba, que publica la release.
+# -----------------------------------------------------------------------------
+# name: release
+# on:
+#   workflow_dispatch:
+#     inputs:
+#       increment: { type: choice, options: [patch, minor, major], default: patch }
+# permissions: { contents: write }
+# jobs:
+#   release:
+#     uses: eagerminds/ci-cd/.github/workflows/release.yml@v1
+#     with:
+#       increment: ${{ inputs.increment }}
+#     secrets: inherit                  # RELEASE_APP_ID y RELEASE_APP_PRIVATE_KEY

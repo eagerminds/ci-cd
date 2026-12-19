@@ -1,0 +1,120 @@
+# =============================================================================
+# Ejemplo: monorepo (API Node + web Angular) con jobs por carpeta y promoción
+# manual de una versión concreta a producción (.github/workflows/ci-cd.yml)
+#
+# - `project-dir` (o --project-dir / CICD_PROJECT_DIR) apunta cada operación a su proyecto.
+# - dorny/paths-filter decide qué proyectos cambiaron; cada job solo corre si cambia su carpeta.
+# - Monorepo: claves de Sonar e imágenes distintas por proyecto.
+# =============================================================================
+name: ci-cd
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Versión release de la API a desplegar en producción (p. ej. 2.3.0)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CICD_AWS_REGION: ${{ vars.CICD_AWS_REGION }}
+
+jobs:
+  changes:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      api: ${{ steps.filter.outputs.api }}
+      web: ${{ steps.filter.outputs.web }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            api: ['services/api/**']
+            web: ['apps/web/**']
+
+  api:
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'node:26', project-dir: services/api, run: test }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with: { image: 'node:26', project-dir: services/api, run: sonar --project-key eagerminds_api }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { project-dir: services/api, run: package docker --name api }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with:
+          project-dir: services/api
+          run: publish ecr --repository api
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd-api, path: services/api/.cicd/, include-hidden-files: true }
+
+  web:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'node:26-browsers', project-dir: apps/web, run: test }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'node:26-browsers', project-dir: apps/web, run: package }
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd-web, path: apps/web/.cicd/, include-hidden-files: true }
+
+  deploy-api-staging:
+    needs: api
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cicd-api, path: services/api/.cicd }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_ECS_CLUSTER: ${{ vars.CICD_ECS_CLUSTER }}
+        with:
+          project-dir: services/api
+          run: deploy ecs --service api
+          environment: staging
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}
+
+  # Promoción: despliega a producción una versión YA publicada (sin recompilar).
+  promote-api-to-production:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_ECS_CLUSTER: ${{ vars.CICD_ECS_CLUSTER }}
+          CICD_VERSION: ${{ inputs.version }}
+        with:
+          project-dir: services/api
+          run: deploy ecs --service api
+          environment: production
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}

@@ -1,0 +1,8 @@
+# Libraries are sourced dynamically from toolkit/bin/cicd.
+external-sources=true
+# SC1091: sourced files resolved at runtime.
+# SC2034: globals are shared between sourced files (params -> targets).
+# SC2153: same reason (variables defined in another sourced file).
+# SC2317: functions invoked indirectly (tech_call, poll_until callbacks).
+# SC2016: intentional literals (${env.X} for Maven, JMESPath backticks).
+disable=SC1091,SC2034,SC2153,SC2317,SC2016

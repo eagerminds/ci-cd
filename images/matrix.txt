@@ -1,0 +1,50 @@
+# cicd runner image matrix: <image> <toolchain-tag> <build-args...>
+# Published as ghcr.io/eagerminds/cicd-<image>:<toolchain-tag>-<toolkit-version>
+# (plus -<major>.<minor> and -<major> moving tags; from main,
+# <toolchain-tag>-<X.Y.Z-dev.N> and the moving <toolchain-tag>-dev), for
+# linux/amd64 and linux/arm64. The base image has no toolchain and is tagged
+# <toolkit-version>.
+#
+# Adding a toolchain version = adding one line. No code is duplicated: one
+# parameterized Dockerfile (images/Dockerfile) + one install script per
+# technology (images/tech/<image>.sh).
+
+base    -       BASE_IMAGE=debian:bookworm-slim INSTALL_DEPLOY_TOOLS=true
+
+java    8       BASE_IMAGE=maven:3.9-eclipse-temurin-8
+java    11      BASE_IMAGE=maven:3.9-eclipse-temurin-11
+java    17      BASE_IMAGE=maven:3.9-eclipse-temurin-17
+java    21      BASE_IMAGE=maven:3.9-eclipse-temurin-21
+java    25      BASE_IMAGE=maven:3.9-eclipse-temurin-25
+
+node    18      BASE_IMAGE=node:18-bookworm-slim
+node    20      BASE_IMAGE=node:20-bookworm-slim
+node    22      BASE_IMAGE=node:22-bookworm-slim
+node    24      BASE_IMAGE=node:24-bookworm-slim
+node    26      BASE_IMAGE=node:26-trixie-slim
+node    22-browsers BASE_IMAGE=node:22-bookworm-slim INSTALL_BROWSERS=true
+node    24-browsers BASE_IMAGE=node:24-bookworm-slim INSTALL_BROWSERS=true
+node    26-browsers BASE_IMAGE=node:26-trixie-slim INSTALL_BROWSERS=true
+
+php     8.1     BASE_IMAGE=php:8.1-cli-bookworm
+php     8.2     BASE_IMAGE=php:8.2-cli-bookworm
+php     8.3     BASE_IMAGE=php:8.3-cli-bookworm
+php     8.4     BASE_IMAGE=php:8.4-cli-bookworm
+php     8.5     BASE_IMAGE=php:8.5-cli-bookworm
+
+python  3.11    BASE_IMAGE=python:3.11-slim-bookworm
+python  3.12    BASE_IMAGE=python:3.12-slim-bookworm
+python  3.13    BASE_IMAGE=python:3.13-slim-bookworm
+python  3.14    BASE_IMAGE=python:3.14-slim-trixie
+python  3.15    BASE_IMAGE=python:3.15-slim-trixie
+
+swift   6.0     BASE_IMAGE=swift:6.0-noble
+swift   6.1     BASE_IMAGE=swift:6.1-noble
+swift   6.2     BASE_IMAGE=swift:6.2-noble
+swift   6.3     BASE_IMAGE=swift:6.3-noble
+swift   6.4     BASE_IMAGE=swift:6.4-noble
+
+dotnet  6.0     BASE_IMAGE=mcr.microsoft.com/dotnet/sdk:6.0-bookworm-slim
+dotnet  8.0     BASE_IMAGE=mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim
+dotnet  9.0     BASE_IMAGE=mcr.microsoft.com/dotnet/sdk:9.0-bookworm-slim
+dotnet  10.0    BASE_IMAGE=mcr.microsoft.com/dotnet/sdk:10.0-noble

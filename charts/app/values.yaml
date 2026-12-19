@@ -1,0 +1,103 @@
+# Corporate application chart. Applications override these values in
+# deploy/values.yaml and deploy/values-<environment>.yaml (picked up
+# automatically by `cicd deploy eks`) or with --set.
+
+# Set by cicd deploy eks (image.repository / image.tag).
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+replicaCount: 2
+
+# Container
+containerPort: 8080
+command: []
+args: []
+# Plain environment variables (name: value)
+env: {}
+# Extra env entries (valueFrom, secretKeyRef...)
+extraEnv: []
+# Secrets/ConfigMaps exposed as environment variables
+envFrom: []
+#  - secretRef:
+#      name: my-app-secrets
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+probes:
+  enabled: true
+  path: /health
+  liveness:
+    initialDelaySeconds: 20
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    failureThreshold: 3
+
+service:
+  enabled: true
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: alb
+  annotations: {}
+  #  alb.ingress.kubernetes.io/scheme: internal
+  #  alb.ingress.kubernetes.io/target-type: ip
+  hosts: []
+  #  - host: my-app.example.com
+  #    paths: ["/"]
+  tls: []
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+serviceAccount:
+  create: true
+  name: ""
+  # IRSA: eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<app-role>
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop: ["ALL"]
+
+terminationGracePeriodSeconds: 30
+
+# Traceability metadata, set by cicd deploy eks. Rendered as annotations on
+# the Deployment (not on pods, so they do not force restarts by themselves).
+cicd:
+  version: ""
+  commit: ""
+  buildNumber: ""
+  environment: ""
+  pipelineUrl: ""

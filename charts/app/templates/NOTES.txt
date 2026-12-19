@@ -1,0 +1,6 @@
+{{ include "app.name" . }} deployed to namespace {{ .Release.Namespace }} (revision {{ .Release.Revision }})
+Image: {{ .Values.image.repository }}:{{ .Values.image.tag }}
+{{- with .Values.cicd.commit }}
+Commit: {{ . }}
+{{- end }}
+Rollback: cicd rollback eks --cluster <cluster> --namespace {{ .Release.Namespace }} --release {{ .Release.Name }}

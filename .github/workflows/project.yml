@@ -1,0 +1,251 @@
+# Reusable pipeline of one project of any technology (workflow_call):
+#
+#   always                          cicd test, cicd package (and sonar, if asked)
+#   default branch (not a PR)       cicd publish: development version
+#   tag v*                          cicd publish: the release
+#   both, with deploy               cicd deploy <deploy> in the environment
+#
+# The runner image comes from the .tool-versions of the project (image: auto);
+# the destination of publish, from CICD_PUBLISH_<ECOSYSTEM> (variables of the
+# repository or of the organization). The toolkit and its images are those of
+# the version this workflow is used with (@v1, @v1.4.2, @v1.4.3-dev.57).
+#
+#   jobs:
+#     pipeline:
+#       uses: eagerminds/ci-cd/.github/workflows/project.yml@v1
+#       secrets: inherit
+#
+# The caller grants the permissions: contents: read (write for the GitHub
+# Release), packages: write (GitHub Packages), id-token: write (CodeArtifact,
+# npm --provenance, AWS deploys), pages: write (deploy github-pages). The
+# runner images are public. See examples/project.yml.
+name: project
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: Name of the project (jobs and artifacts); default the repository
+        type: string
+        default: ''
+      project-dir:
+        description: Directory of the project in the repository
+        type: string
+        default: .
+      image:
+        description: Runner image (auto, java:25, node:26, base...)
+        type: string
+        default: auto
+      source-artifact:
+        description: Artifact of this run with the sources of the project, laid over the checkout (projects.yml)
+        type: string
+        default: ''
+      version:
+        description: Version of the artifacts (CICD_VERSION); default the one the toolkit computes
+        type: string
+        default: ''
+      env:
+        description: 'More variables of the toolkit, a JSON object (e.g. {"CICD_NODE_PUBLISH_DIR": "dist"})'
+        type: string
+        default: '{}'
+      test-command:
+        description: Command that replaces the tests of the technology (CICD_TEST_COMMAND)
+        type: string
+        default: ''
+      sonar:
+        description: Quality analysis with SonarQube (vars.SONAR_HOST_URL, secrets.SONAR_TOKEN)
+        type: boolean
+        default: false
+      publish:
+        description: Publish in pushes to the default branch and in tags
+        type: boolean
+        default: true
+      publish-args:
+        description: Options of cicd publish (e.g. --provenance --sbom)
+        type: string
+        default: ''
+      deploy:
+        description: Target of cicd deploy and its options (e.g. github-pages, s3 --bucket b); none by default
+        type: string
+        default: ''
+      deploy-image:
+        description: Runner image of the deploy
+        type: string
+        default: base
+      environment:
+        description: GitHub environment of the deploy (its variables and protection rules)
+        type: string
+        default: ''
+      runs-on:
+        description: Runner
+        type: string
+        default: ubuntu-latest
+      docker:
+        description: Mount the Docker socket (cicd package docker, Testcontainers)
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: Version of the artifacts
+        value: ${{ jobs.project.outputs.version }}
+    # Optional. secrets: inherit passes them from the same organization; from
+    # another one, the caller passes them by name.
+    secrets:
+      SONAR_TOKEN:
+        description: Token of SonarQube/SonarCloud (sonar)
+        required: false
+      NPM_TOKEN:
+        description: Token of npmjs (publish npmjs)
+        required: false
+
+env:
+  # Destination of publish by ecosystem, and the configuration it may need.
+  CICD_PUBLISH_MAVEN: ${{ vars.CICD_PUBLISH_MAVEN }}
+  CICD_PUBLISH_NPM: ${{ vars.CICD_PUBLISH_NPM }}
+  CICD_PUBLISH_NUGET: ${{ vars.CICD_PUBLISH_NUGET }}
+  CICD_PUBLISH_COMPOSER: ${{ vars.CICD_PUBLISH_COMPOSER }}
+  CICD_PUBLISH_PYTHON: ${{ vars.CICD_PUBLISH_PYTHON }}
+  CICD_PUBLISH_SWIFT: ${{ vars.CICD_PUBLISH_SWIFT }}
+  CICD_PUBLISH_GENERIC: ${{ vars.CICD_PUBLISH_GENERIC }}
+  CICD_CODEARTIFACT_DOMAIN: ${{ vars.CICD_CODEARTIFACT_DOMAIN }}
+  CICD_CODEARTIFACT_DOMAIN_OWNER: ${{ vars.CICD_CODEARTIFACT_DOMAIN_OWNER }}
+  CICD_CODEARTIFACT_REPOSITORY: ${{ vars.CICD_CODEARTIFACT_REPOSITORY }}
+  CICD_CODEARTIFACT_PUBLISH_REPOSITORY: ${{ vars.CICD_CODEARTIFACT_PUBLISH_REPOSITORY }}
+  CICD_SWIFT_REGISTRY_SCOPE: ${{ vars.CICD_SWIFT_REGISTRY_SCOPE }}
+  CICD_S3_ARTIFACTS_URI: ${{ vars.CICD_S3_ARTIFACTS_URI }}
+  CICD_COMPOSER_REPOSITORY_URL: ${{ vars.CICD_COMPOSER_REPOSITORY_URL }}
+  CICD_VERSION: ${{ inputs.version }}
+
+jobs:
+  project:
+    name: ${{ inputs.name || github.event.repository.name }}
+    runs-on: ${{ inputs.runs-on }}
+    outputs:
+      version: ${{ steps.test.outputs.version }}
+      deploy: ${{ steps.publish.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Sources of the project
+        if: inputs.source-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.source-artifact }}
+      - name: Variables of the project
+        if: inputs.env != '' && inputs.env != '{}'
+        env:
+          PROJECT_ENV: ${{ inputs.env }}
+        run: |
+          set -euo pipefail
+          jq -e 'type == "object"' <<< "$PROJECT_ENV" >/dev/null || { echo "::error::env must be a JSON object"; exit 2; }
+          forward="${CICD_FORWARD_ENV:-}"
+          while IFS=$'\t' read -r name value; do
+            [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && ! "$name" =~ ^(GITHUB_|RUNNER_|ACTIONS_|PATH$|HOME$) ]] \
+              || { echo "::error::Invalid variable '${name}' in env"; exit 2; }
+            delimiter="EOF_$(openssl rand -hex 12)"
+            { echo "${name}<<${delimiter}"; base64 -d <<< "$value"; echo; echo "$delimiter"; } >> "$GITHUB_ENV"
+            [[ "$name" == CICD_* ]] || forward="${forward:+${forward},}${name}"
+          done < <(jq -r 'to_entries[] | "\(.key)\t\(.value | tostring | @base64)"' <<< "$PROJECT_ENV")
+          echo "CICD_FORWARD_ENV=${forward}" >> "$GITHUB_ENV"
+
+      - name: Test
+        id: test
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_TEST_COMMAND: ${{ inputs.test-command }}
+        with:
+          image: ${{ inputs.image }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          project-dir: ${{ inputs.project-dir }}
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.CICD_AWS_REGION }}
+          docker: ${{ inputs.docker }}
+          run: test
+      - name: Sonar
+        if: inputs.sonar
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          image: ${{ inputs.image }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          project-dir: ${{ inputs.project-dir }}
+          run: sonar
+      - name: Package
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        with:
+          image: ${{ inputs.image }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          project-dir: ${{ inputs.project-dir }}
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.CICD_AWS_REGION }}
+          docker: ${{ inputs.docker }}
+          run: package
+      - name: Publish
+        id: publish
+        # Any run of the default branch or of a tag v* that is not a pull request: a push, a manual
+        # run (the publish of a release tag whose push did not start the workflow, as a tag pushed
+        # with GITHUB_TOKEN), a schedule or a repository_dispatch (a site rebuilt from other
+        # repositories).
+        if: >-
+          !startsWith(github.event_name, 'pull_request')
+          && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          DEPLOY: ${{ inputs.deploy }}
+        run: |
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          [[ -z "$DEPLOY" ]] || echo "deploy=true" >> "$GITHUB_OUTPUT"
+      - if: steps.publish.outputs.publish == 'true'
+        uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        with:
+          image: ${{ inputs.image }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          project-dir: ${{ inputs.project-dir }}
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.CICD_AWS_REGION }}
+          docker: ${{ inputs.docker }}
+          run: publish ${{ inputs.publish-args }}
+      # The deploy job uses the artifacts and the version of this one.
+      - if: steps.publish.outputs.deploy == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cicd-deploy-${{ inputs.name || github.event.repository.name }}
+          path: ${{ inputs.project-dir }}/.cicd
+          include-hidden-files: true
+          retention-days: 1
+
+  deploy:
+    name: deploy ${{ inputs.name || github.event.repository.name }}
+    needs: project
+    if: needs.project.outputs.deploy == 'true'
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: cicd-deploy-${{ github.repository }}-${{ inputs.name }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - if: inputs.source-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.source-artifact }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: cicd-deploy-${{ inputs.name || github.event.repository.name }}
+          path: ${{ inputs.project-dir }}/.cicd
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with:
+          image: ${{ inputs.deploy-image }}
+          toolkit-ref: ${{ job.workflow_ref }}
+          project-dir: ${{ inputs.project-dir }}
+          environment: ${{ inputs.environment }}
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.CICD_AWS_REGION }}
+          run: deploy ${{ inputs.deploy }}

@@ -1,0 +1,98 @@
+# =============================================================================
+# Ejemplo: librería (Maven, Gradle, npm o NuGet) publicada en GitHub Packages,
+# AWS CodeArtifact o npmjs (.github/workflows/library.yml del proyecto)
+#
+#   pull request   build + test + Sonar
+#   main           publica la versión de desarrollo (1.4.0-SNAPSHOT en Maven;
+#                  1.4.1-dev.57 con dist-tag dev en npm y NuGet; 1.4.1.dev57 en Python)
+#   tag v*         publica la versión final
+#   manual         release
+#
+# Lo más corto es el workflow reutilizable (examples/project.yml): el destino
+# sale de CICD_PUBLISH_MAVEN, _NPM o _NUGET y la imagen del .tool-versions.
+# Este ejemplo compone los jobs con la action, eligiendo el destino en el job publish:
+#   github         GitHub Packages con el GITHUB_TOKEN del job (packages: write).
+#                  npm: el paquete debe llamarse @<owner>/<nombre>.
+#   codeartifact   variables CICD_CODEARTIFACT_DOMAIN y CICD_CODEARTIFACT_REPOSITORY,
+#                  rol CICD_BUILD_ROLE_ARN con OIDC (id-token: write).
+#   npmjs          secreto NPM_TOKEN; --provenance firma el origen (id-token: write).
+#   (sin destino)  el de la variable del ecosistema, como el workflow reutilizable.
+# NuGet: `cicd package --kind library` genera el .nupkg antes de publicar.
+# Un workspace de npm publica todos sus paquetes no privados con la misma versión.
+# =============================================================================
+name: library
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'java:25', run: build }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'java:25', run: test }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with: { image: 'java:25', run: sonar }
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write          # GitHub Packages
+      id-token: write          # CodeArtifact (OIDC) o npm --provenance
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      # GitHub Packages
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'java:25', run: publish github }
+      # AWS CodeArtifact
+      # - uses: eagerminds/ci-cd/actions/cicd@v1
+      #   env:
+      #     CICD_CODEARTIFACT_DOMAIN: ${{ vars.CICD_CODEARTIFACT_DOMAIN }}
+      #     CICD_CODEARTIFACT_REPOSITORY: ${{ vars.CICD_CODEARTIFACT_REPOSITORY }}
+      #   with:
+      #     image: 'java:25'
+      #     run: publish codeartifact
+      #     aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+      #     aws-region: ${{ vars.CICD_AWS_REGION }}
+      # npmjs (librerías npm)
+      # - uses: eagerminds/ci-cd/actions/cicd@v1
+      #   env:
+      #     NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      #   with: { image: 'node:26', run: publish npmjs --provenance }
+
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_GIT_TOKEN: ${{ steps.app.outputs.token }}
+        with: { image: 'java:25', run: release }

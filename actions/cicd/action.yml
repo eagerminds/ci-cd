@@ -1,0 +1,233 @@
+# Runs an operation of the cicd toolkit in its runner image, with the context
+# of the workflow. It is the only piece projects use from this repository:
+#
+#   - uses: eagerminds/ci-cd/actions/cicd@v1
+#     with:
+#       image: java:25
+#       run: build
+#
+# The version of the action selects the version of the toolkit (v1 -> the
+# images <toolchain>-1; a development tag v1.5.0-dev.12 -> <toolchain>-1.5.0-dev.12;
+# a branch or a commit -> the moving <toolchain>-dev). The same command runs
+# locally:
+#
+#   docker run --rm -v "$PWD:/workspace" -v /var/run/docker.sock:/var/run/docker.sock \
+#     ghcr.io/eagerminds/cicd-java:25-1 cicd build
+#
+# Do not use it in a job with `container:`: it starts its own container with
+# the Docker engine of the runner.
+#
+# The container receives the context of the workflow (CI, GITHUB_*, RUNNER_*,
+# the OIDC request variables), the configuration of the toolkit (CICD_*, AWS_*,
+# SONAR_*, CODEARTIFACT_*, NPM_TOKEN) and GITHUB_TOKEN (the token of the job,
+# unless the job defines another one). CICD_FORWARD_ENV adds more variables by
+# name, separated by spaces or commas (e.g. a token the tests of the project need):
+#
+#     env:
+#       CICD_FORWARD_ENV: PACT_BROKER_TOKEN
+#       PACT_BROKER_TOKEN: ${{ secrets.PACT_BROKER_TOKEN }}
+#
+# `image: native` runs the toolkit of this same version directly on the runner,
+# without a container: for toolchains that only exist on the runner's OS, such
+# as Xcode on the macOS runners (Swift desktop apps). Then the runner brings the
+# tools (macOS runners: Xcode, jq, AWS CLI; bash >= 4.4 is installed with
+# Homebrew when missing).
+name: cicd
+description: Runs an operation of the corporate cicd toolkit (build, test, sonar, package, publish, deploy, rollback, release) in its runner image.
+author: Eager Minds
+branding:
+  icon: package
+  color: blue
+
+inputs:
+  image:
+    description: >-
+      Runner image: base, java:<8|11|17|21|25>, node:<18|20|22|24|26|22-browsers|24-browsers|26-browsers>,
+      php:<8.1|8.2|8.3|8.4|8.5>, python:<3.11|3.12|3.13|3.14|3.15>, dotnet:<6.0|8.0|9.0|10.0>,
+      swift:<6.0|6.1|6.2|6.3|6.4> (Swift packages on Linux), auto (the toolchain of the
+      .tool-versions of the project, base without it), a full image reference
+      (registry/name:tag), or native (no container: the toolkit runs on the runner itself,
+      e.g. Xcode on a macOS runner).
+    required: false
+    default: base
+  toolkit-ref:
+    description: >-
+      Version of the toolkit and of its images (v1, v1.4.2, v1.4.3-dev.57), when the action is
+      not used by a version tag: the reusable workflows of this repository pass theirs.
+      Default: the reference of the action.
+    required: false
+    default: ''
+  run:
+    description: Operation and arguments of cicd, as on the command line (e.g. "build", "publish github", "deploy eks --set ingress.enabled=true").
+    required: true
+  project-dir:
+    description: Project directory inside the repository (monorepos).
+    required: false
+    default: ''
+  environment:
+    description: Target environment of deploy and rollback; use the same name as the environment of the job.
+    required: false
+    default: ''
+  aws-role-arn:
+    description: "IAM role assumed with the OIDC token of the job (needs 'permissions: id-token: write')."
+    required: false
+    default: ''
+  aws-region:
+    description: AWS region.
+    required: false
+    default: ''
+  github-packages-token:
+    description: "Token for publish github and publish ghcr (needs 'permissions: packages: write'; 'contents: write' for GitHub Releases). The runner image is always pulled with the token of the job."
+    required: false
+    default: ${{ github.token }}
+  cache:
+    description: Cache the dependencies of Maven, Gradle, npm, Composer, NuGet, pip, uv, Poetry, SwiftPM and Sonar between runs.
+    required: false
+    default: 'true'
+  docker:
+    description: Mount the Docker socket of the runner (package docker, publish ecr|ghcr). Ignored with image native.
+    required: false
+    default: 'true'
+
+outputs:
+  version:
+    description: Version of the artifacts computed by the toolkit (e.g. 1.4.1-dev.57, or 1.4.1 in a release tag).
+    value: ${{ steps.cicd.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the runner image
+      id: image
+      shell: bash
+      env:
+        INPUT_IMAGE: ${{ inputs.image }}
+        INPUT_TOOLKIT_REF: ${{ inputs.toolkit-ref }}
+        ACTION_REF: ${{ github.action_ref }}
+        PROJECT_DIR: ${{ inputs.project-dir || env.CICD_PROJECT_DIR }}
+      run: |
+        set -euo pipefail
+        bash "${GITHUB_ACTION_PATH}/resolve-image.sh"
+        echo "cache=${RUNNER_TEMP}/cicd-cache" >> "$GITHUB_OUTPUT"
+
+    # Works whether the packages are public or private: pulls without credentials and,
+    # only if that fails, with the token of the job (needs 'packages: read' and
+    # read access of the repository to the package). The credentials live in a
+    # temporary Docker config removed at the end of the step.
+    - name: Pull the runner image
+      if: startsWith(steps.image.outputs.image, 'ghcr.io/eagerminds/cicd-')
+      shell: bash
+      env:
+        CICD_IMAGE: ${{ steps.image.outputs.image }}
+        REGISTRY_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        err="$(mktemp "${RUNNER_TEMP}/cicd-pull.XXXXXX")"
+        docker_config="$(mktemp -d "${RUNNER_TEMP}/cicd-docker.XXXXXX")"
+        trap 'rm -rf "$err" "$docker_config"' EXIT
+        if docker pull -q "$CICD_IMAGE" 2>"$err"; then
+          exit 0
+        fi
+        echo "Pull without credentials failed ($(tr '\n' ' ' < "$err")); retrying with the token of the job."
+        if printf '%s' "$REGISTRY_TOKEN" | DOCKER_CONFIG="$docker_config" docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>"$err" \
+          && DOCKER_CONFIG="$docker_config" docker pull -q "$CICD_IMAGE" 2>"$err"; then
+          exit 0
+        fi
+        cat "$err" >&2
+        echo "::error::Cannot pull ${CICD_IMAGE}. If the package is private, declare 'packages: read' in the job and give this repository read access in Package settings -> Manage Actions access."
+        exit 1
+
+    # The key, computed once before the run: the post step of actions/cache evaluates
+    # its inputs again. Not with hashFiles: it fails on files the runner cannot read,
+    # which an earlier run of the same job leaves (created as root by the containers
+    # of the build, as .build/ of Swift); those, and the directories of dependencies
+    # and outputs, are skipped.
+    - name: Key of the dependency cache
+      id: cache-key
+      if: inputs.cache == 'true'
+      shell: bash
+      env:
+        PREFIX: cicd-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.toolchain }}-${{ inputs.project-dir }}-
+      run: |
+        sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+        hash="$(cd "$GITHUB_WORKSPACE" && find . \( -name .git -o -name node_modules -o -name .build -o -name vendor -o -name target -o -name .cicd \) -prune -o -type f \
+          \( -name pom.xml -o -name '*.gradle' -o -name '*.gradle.kts' -o -name gradle.properties -o -name package-lock.json \
+          -o -name yarn.lock -o -name pnpm-lock.yaml -o -name composer.lock -o -name packages.lock.json -o -name '*.csproj' \
+          -o -name pyproject.toml -o -name 'requirements*.txt' -o -name uv.lock -o -name poetry.lock -o -name Package.resolved \) \
+          -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 -r cat 2>/dev/null | sum | cut -c1-64)"
+        echo "key=${PREFIX}${hash}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the dependency cache
+      if: inputs.cache == 'true'
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.image.outputs.cache }}
+        key: ${{ steps.cache-key.outputs.key }}
+        restore-keys: |
+          cicd-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.toolchain }}-${{ inputs.project-dir }}-
+
+    - name: cicd ${{ inputs.run }}
+      id: cicd
+      shell: bash
+      env:
+        CICD_IMAGE: ${{ steps.image.outputs.image }}
+        CICD_CACHE: ${{ steps.image.outputs.cache }}
+        CICD_RUN: ${{ inputs.run }}
+        # Inputs win; otherwise the variables of the job or workflow, if any.
+        CICD_PROJECT_DIR: ${{ inputs.project-dir || env.CICD_PROJECT_DIR }}
+        CICD_ENVIRONMENT: ${{ inputs.environment || env.CICD_ENVIRONMENT }}
+        CICD_AWS_ROLE_ARN: ${{ inputs.aws-role-arn || env.CICD_AWS_ROLE_ARN }}
+        CICD_AWS_REGION: ${{ inputs.aws-region || env.CICD_AWS_REGION }}
+        CICD_GITHUB_PACKAGES_TOKEN: ${{ inputs.github-packages-token }}
+        # pr comment, pr approvals, deploy github-pages and the release assets.
+        GITHUB_TOKEN: ${{ env.GITHUB_TOKEN || github.token }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_DOCKER: ${{ inputs.docker }}
+      run: |
+        set -euo pipefail
+        if [[ "$CICD_IMAGE" == native ]]; then
+          # The toolkit of this version of the action, with a bash >= 4.4 (macOS ships 3.2).
+          if ! bash -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))'; then
+            if [[ "$RUNNER_OS" == macOS ]] && command -v brew >/dev/null; then
+              echo "Installing bash >= 4.4 with Homebrew"
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet bash >/dev/null
+              PATH="$(brew --prefix)/bin:${PATH}"
+            else
+              echo "::error::image native needs bash >= 4.4 on the runner"; exit 2
+            fi
+          fi
+          PATH="${GITHUB_ACTION_PATH}/../../toolkit/bin:${PATH}"
+          export PATH
+          if [[ "$INPUT_CACHE" == true ]]; then
+            export CICD_SWIFTPM_CACHE="${CICD_CACHE}/swiftpm"
+            mkdir -p "$CICD_SWIFTPM_CACHE"
+          fi
+          cd "$GITHUB_WORKSPACE"
+          bash -c "cicd ${CICD_RUN}"
+        else
+          args=(run --rm -v "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}" -w "${GITHUB_WORKSPACE}" -v "${RUNNER_TEMP}:${RUNNER_TEMP}")
+          [[ "$INPUT_DOCKER" == true ]] && args+=(-v /var/run/docker.sock:/var/run/docker.sock)
+          if [[ "$INPUT_CACHE" == true ]]; then
+            for dir in m2:/root/.m2 gradle:/root/.gradle npm:/root/.npm composer:/root/.cache/composer nuget:/root/.nuget/packages pip:/root/.cache/pip uv:/root/.cache/uv poetry:/root/.cache/pypoetry swiftpm:/root/.cache/org.swift.swiftpm sonar:/root/.sonar/cache; do
+              mkdir -p "${CICD_CACHE}/${dir%%:*}"
+              args+=(-v "${CICD_CACHE}/${dir%%:*}:${dir#*:}")
+            done
+          fi
+          # The context of the workflow and the configuration of the toolkit, by
+          # name (values never appear in the command line).
+          while IFS= read -r name; do
+            [[ -n "${!name:-}" ]] && args+=(-e "$name")
+          done < <(compgen -e | grep -E '^(CI|GITHUB_[A-Z_]+|RUNNER_[A-Z_]+|ACTIONS_ID_TOKEN_REQUEST_(URL|TOKEN)|CICD_[A-Z0-9_]+|AWS_[A-Z_]+|SONAR_[A-Z_]+|CODEARTIFACT_[A-Z_]+|NPM_TOKEN)$' | grep -vE '^(CICD_IMAGE|CICD_CACHE|CICD_RUN)$')
+          forward="${CICD_FORWARD_ENV:-}"
+          for name in ${forward//,/ }; do
+            [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "::error::Invalid variable name '${name}' in CICD_FORWARD_ENV"; exit 2; }
+            [[ -n "${!name:-}" ]] && args+=(-e "$name")
+          done
+          docker "${args[@]}" "$CICD_IMAGE" bash -c "cicd ${CICD_RUN}"
+        fi
+
+        state="${GITHUB_WORKSPACE}/${CICD_PROJECT_DIR:-.}/.cicd/version.env"
+        if [[ -f "$state" ]]; then
+          version="$(sed -nE "s/^CICD_ARTIFACT_VERSION=(.*)$/\1/p" "$state" | tr -d "'\"")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+        fi

@@ -1,0 +1,159 @@
+# =============================================================================
+# Ejemplo: servicio Java 25 + Maven -> imagen Docker en ECR -> ECS en Fargate
+#   (.github/workflows/ci-cd.yml del proyecto)
+#
+#   pull request   build + test + Sonar (quality gate)
+#   main           + imagen pre-release en ECR + despliegue a staging
+#   tag v*         + imagen release + despliegue a producción (aprobación del
+#                  entorno production: "Required reviewers")
+#   manual         release (versión final + tag + siguiente SNAPSHOT) o rollback
+#
+# Infraestructura (Terraform/CDK, fuera de este workflow): clúster ECS, servicio
+# con launch type FARGATE (o capacity provider FARGATE/FARGATE_SPOT), task
+# definition con requiresCompatibilities FARGATE, networkMode awsvpc, cpu/memory
+# y executionRoleArn. `cicd deploy ecs` registra una nueva revisión copiando la
+# actual y cambiando solo la imagen, así que todo lo anterior se conserva.
+# Activa en el servicio el "deployment circuit breaker" con rollback: si las
+# tareas nuevas no arrancan, ECS vuelve a la revisión anterior y el job falla.
+#
+# Graviton (ARM64, más barato): runtimePlatform.cpuArchitecture ARM64 en la task
+# definition y `package docker --platform linux/arm64` (con QEMU en el runner).
+#
+# Variables (Settings -> Secrets and variables -> Actions; ver docs/configuracion.md):
+#   Organización: SONAR_HOST_URL (variable), SONAR_TOKEN (secreto), CICD_AWS_REGION
+#   Repositorio:  CICD_BUILD_ROLE_ARN (rol de build: push a ECR)
+#   Entornos staging y production: CICD_AWS_ROLE_ARN (rol de deploy),
+#                 CICD_ECS_CLUSTER, CICD_ECS_SERVICE (por defecto: nombre del repositorio)
+#   Secretos RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY: GitHub App de releases.
+#
+# Dockerfile de la aplicación (usa el JAR de `cicd package`):
+#   FROM eclipse-temurin:25-jre
+#   ARG APP_VERSION
+#   ENV APP_VERSION=${APP_VERSION}
+#   COPY .cicd/artifacts/*.jar /app/app.jar
+#   USER 1000
+#   ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/app.jar"]
+# =============================================================================
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operación manual
+        type: choice
+        options: [release, rollback-staging, rollback-production]
+
+permissions:
+  contents: read
+
+env:
+  CICD_AWS_REGION: ${{ vars.CICD_AWS_REGION }}
+
+jobs:
+  verify:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # blame/SCM exacto en Sonar
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'java:25', run: build }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'java:25', run: test }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with: { image: 'java:25', run: sonar }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'java:25', run: package }      # JAR en .cicd/artifacts/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-results, path: target/surefire-reports/ }
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd, path: .cicd/, include-hidden-files: true }
+
+  image:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cicd, path: .cicd }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { run: package docker }                 # tags <versión>, sha-<commit> y el canal dev/latest
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with:
+          run: publish ecr
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd-image, path: .cicd/, include-hidden-files: true }
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    # main -> staging; tag v* -> production (con aprobación del entorno)
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+    concurrency: ecs-${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cicd-image, path: .cicd }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_ECS_CLUSTER: ${{ vars.CICD_ECS_CLUSTER }}
+          CICD_ECS_SERVICE: ${{ vars.CICD_ECS_SERVICE }}
+        with:
+          # Espera a que el rollout termine (tareas nuevas sanas en el target group).
+          run: deploy ecs --timeout 20m
+          environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_GIT_TOKEN: ${{ steps.app.outputs.token }}
+        with: { image: 'java:25', run: release }
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.operation, 'rollback-')
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.operation == 'rollback-production' && 'production' || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_ECS_CLUSTER: ${{ vars.CICD_ECS_CLUSTER }}
+          CICD_ECS_SERVICE: ${{ vars.CICD_ECS_SERVICE }}
+        with:
+          run: rollback ecs        # revisión ACTIVE anterior de la task definition
+          environment: ${{ inputs.operation == 'rollback-production' && 'production' || 'staging' }}
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}

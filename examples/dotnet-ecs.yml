@@ -1,0 +1,84 @@
+# =============================================================================
+# Ejemplo: API .NET 10 -> imagen Docker -> ECS (Fargate)
+#   (.github/workflows/ci-cd.yml del proyecto)
+#
+# Versión en Directory.Build.props (<Version>1.3.0</Version>).
+# Variables del repositorio: CICD_DOTNET_PROJECT=src/Api/Api.csproj, CICD_AWS_REGION,
+#   CICD_BUILD_ROLE_ARN (rol de build: push a ECR)
+# Entornos staging y production: CICD_AWS_ROLE_ARN, CICD_ECS_CLUSTER, CICD_ECS_SERVICE
+# Recomendado: activar el "deployment circuit breaker" con rollback en el servicio.
+# =============================================================================
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CICD_AWS_REGION: ${{ vars.CICD_AWS_REGION }}
+  CICD_DOTNET_PROJECT: ${{ vars.CICD_DOTNET_PROJECT }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with: { image: 'dotnet:10.0', run: sonar }      # .NET: begin + build + test (cobertura) + end
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'dotnet:10.0', run: package }    # dotnet publish -> .cicd/artifacts/publish + zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-results, path: test-results/ }
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd, path: .cicd/, include-hidden-files: true }
+
+  image:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cicd, path: .cicd }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { run: package docker }                  # Dockerfile: COPY .cicd/artifacts/publish/ /app/
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with:
+          run: publish ecr
+          aws-role-arn: ${{ vars.CICD_BUILD_ROLE_ARN }}
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd-image, path: .cicd/, include-hidden-files: true }
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    # main -> staging; tag v* -> production (con aprobación del entorno)
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cicd-image, path: .cicd }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_ECS_CLUSTER: ${{ vars.CICD_ECS_CLUSTER }}
+          CICD_ECS_SERVICE: ${{ vars.CICD_ECS_SERVICE }}
+        with:
+          run: deploy ecs --timeout 15m
+          environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}

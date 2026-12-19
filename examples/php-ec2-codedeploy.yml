@@ -1,0 +1,107 @@
+# =============================================================================
+# Ejemplo: aplicación PHP 8.5 (Composer) -> EC2 con AWS CodeDeploy
+#   (.github/workflows/ci-cd.yml del proyecto)
+#
+# La aplicación aporta su appspec.yml (descriptor de despliegue de CodeDeploy).
+# Versión: tags git (convención Composer) -> `cicd release` solo crea el tag.
+# Entornos staging y production: CICD_AWS_ROLE_ARN, CICD_CODEDEPLOY_BUCKET,
+#   CICD_CODEDEPLOY_APPLICATION (por defecto: slug), CICD_CODEDEPLOY_GROUP (por defecto: entorno)
+# =============================================================================
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operación manual
+        type: choice
+        options: [release, rollback-production]
+
+permissions:
+  contents: read
+
+env:
+  CICD_AWS_REGION: ${{ vars.CICD_AWS_REGION }}
+
+jobs:
+  verify:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      CICD_PHP_COVERAGE: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }      # la versión sale de los tags
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'php:8.5', run: build }      # composer install + validate
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'php:8.5', run: test }       # composer test o phpunit (JUnit + clover)
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with: { image: 'php:8.5', run: sonar }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: 'php:8.5', run: package }    # composer --no-dev + zip (incluye appspec.yml)
+      - uses: actions/upload-artifact@v4
+        with: { name: cicd, path: .cicd/, include-hidden-files: true }
+
+  deploy:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/download-artifact@v4
+        with: { name: cicd, path: .cicd }
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_CODEDEPLOY_BUCKET: ${{ vars.CICD_CODEDEPLOY_BUCKET }}
+        with:
+          run: deploy ec2
+          environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_GIT_TOKEN: ${{ steps.app.outputs.token }}
+        with: { image: 'php:8.5', run: release }
+
+  rollback-production:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-production'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_CODEDEPLOY_BUCKET: ${{ vars.CICD_CODEDEPLOY_BUCKET }}
+        with:
+          run: rollback ec2
+          environment: production
+          aws-role-arn: ${{ vars.CICD_AWS_ROLE_ARN }}

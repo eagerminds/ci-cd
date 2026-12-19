@@ -1,0 +1,11 @@
+# Keeps the actions used by this repository up to date, including those
+# pinned by commit SHA (Dependabot updates the SHA and the version comment).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/actions/cicd", "/.github/actions/*"]
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

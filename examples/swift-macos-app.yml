@@ -1,0 +1,148 @@
+# =============================================================================
+# Ejemplo: aplicación de escritorio macOS en Swift (Xcode), distribuida fuera de
+# la Mac App Store (Developer ID)
+#   (.github/workflows/ci-cd.yml del proyecto)
+#
+#   pull request   build + test (JUnit, cobertura), firma ad hoc
+#   main           + app firmada con Developer ID, notarizada, en DMG y zip
+#   tag v*         lo mismo con la versión final (notarización obligatoria), publicada
+#                  como GitHub Release (DMG y zip de la app)
+#   manual         release (MARKETING_VERSION final + tag)
+#
+# Xcode solo existe en macOS: los jobs corren en un runner macOS con `image: native`
+# (el toolkit se ejecuta en el runner, sin contenedor; ver docs/adr/0005-modo-nativo.md).
+# Fija la imagen del runner y la versión de Xcode (CICD_XCODE_VERSION) para que las
+# builds sean reproducibles. En un repositorio privado, el minuto macOS gasta la cuota de Actions
+# unas 10 veces más rápido que el de Linux (en uno público, los runners estándar son gratuitos).
+# Si el repositorio es público: las PR de forks no reciben los secretos de firma (solo corre
+# `verify`), y los logs y los artefactos del workflow los puede ver cualquiera.
+#
+# Versiones:
+#   - La versión del proyecto es MARKETING_VERSION (CFBundleShortVersionString), del
+#     proyecto o de un .xcconfig; `cicd release` la cambia y crea el tag v<versión>.
+#   - `cicd package` archiva con MARKETING_VERSION=<N.N.N> y CURRENT_PROJECT_VERSION=<número
+#     de ejecución> (CFBundleVersion, siempre creciente) sin tocar los ficheros. El Info.plist
+#     debe usar $(MARKETING_VERSION) y $(CURRENT_PROJECT_VERSION) (lo normal desde Xcode 11).
+#   - Los artefactos llevan la versión completa: Demo-1.4.1-dev.57.dmg, o Demo-1.4.1.dmg
+#     en un tag.
+#
+# Firma y notarización (docs/adr/0006-firma-macos.md): el job `distribute` usa el entorno
+# `apple-signing`, cuyos secretos solo existen para main y los tags v* (Settings ->
+# Environments -> apple-signing -> Deployment branches and tags):
+#   CICD_APPLE_CERTIFICATE_P12        base64 -i developer-id.p12  (Developer ID Application
+#                                     + clave privada, exportados desde Keychain Access)
+#   CICD_APPLE_CERTIFICATE_PASSWORD   contraseña del .p12
+#   CICD_APPLE_API_KEY                clave de API de App Store Connect (.p8), rol Developer
+#   CICD_APPLE_API_KEY_ID / CICD_APPLE_API_ISSUER_ID
+# Con ellos, `cicd package` firma el archive con Developer ID y hardened runtime, exporta
+# (método developer-id), crea el DMG, lo firma, lo notariza, graba el ticket en el DMG
+# y en la app, y comprime la app. Si Apple rechaza la notarización, el job falla y
+# muestra el log. Apps con capabilities que exigen perfil (iCloud, push...):
+# CICD_APPLE_PROVISIONING_PROFILES o CICD_XCODE_SIGNING=project (docs/configuracion.md).
+#
+# Publicación (`cicd publish github`): Swift no tiene registro en GitHub Packages, así que sube
+# los artefactos a la GitHub Release del tag, que crea si no existe (notas generadas por GitHub).
+# Corre en Linux (solo usa la API de GitHub) y es el único job con `contents: write`. Para
+# distribuir desde S3/CloudFront o guardar las versiones en CodeArtifact: `publish s3` o
+# `publish codeartifact` (docs/operaciones.md).
+#
+# El esquema debe estar compartido (Manage Schemes -> Shared) para que exista en el repo.
+# Varios esquemas o workspaces: CICD_XCODE_SCHEME / CICD_XCODE_WORKSPACE.
+#
+# Secretos RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY: GitHub App de releases (ver
+# docs/configuracion.md), para que el push del commit y del tag dispare este workflow.
+# =============================================================================
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operación manual
+        type: choice
+        options: [release]
+
+permissions:
+  contents: read
+
+env:
+  CICD_XCODE_VERSION: '26.6'
+  # CICD_XCODE_SCHEME: Demo
+
+jobs:
+  # `test` compila la app y los tests (Debug): en las PR basta con él.
+  verify:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { image: native, run: test }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-results, path: test-results/ }
+
+  distribute:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: apple-signing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_APPLE_CERTIFICATE_P12: ${{ secrets.CICD_APPLE_CERTIFICATE_P12 }}
+          CICD_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.CICD_APPLE_CERTIFICATE_PASSWORD }}
+          CICD_APPLE_API_KEY: ${{ secrets.CICD_APPLE_API_KEY }}
+          CICD_APPLE_API_KEY_ID: ${{ secrets.CICD_APPLE_API_KEY_ID }}
+          CICD_APPLE_API_ISSUER_ID: ${{ secrets.CICD_APPLE_API_ISSUER_ID }}
+          CICD_XCODE_PACKAGE_FORMATS: dmg zip
+          # En un tag, una versión sin notarizar no se puede distribuir: que falle.
+          CICD_APPLE_NOTARIZE: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'auto' }}
+        with: { image: native, run: package }     # DMG + zip de la app + dSYMs en .cicd/artifacts/
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: .cicd/artifacts/, include-hidden-files: true }
+
+  publish:
+    needs: distribute
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: app, path: .cicd/artifacts/ }
+      # Los dSYMs (símbolos para los informes de fallos) se quedan en el artefacto del workflow.
+      - run: rm -f .cicd/artifacts/*-dSYMs.zip
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        with: { run: publish github }     # o "publish github --draft" para revisarla antes
+
+  # `cicd release` solo necesita git y leer/escribir MARKETING_VERSION.
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'release'
+    runs-on: macos-26
+    steps:
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+      - uses: eagerminds/ci-cd/actions/cicd@v1
+        env:
+          CICD_GIT_TOKEN: ${{ steps.app.outputs.token }}
+        with: { image: native, run: release }

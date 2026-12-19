@@ -1,0 +1,22 @@
+# Development of this repository with Docker as the only requirement. On the
+# machine, every make target runs in this container:
+#
+#   make check                      # lint, tests, chart and workflows
+#   make test FILTER=publish
+#   make images FILTER=php JOBS=4   # runner images, in parallel
+#
+# (the same as docker compose run --rm dev make <target>).
+# The socket of the machine lets `make images` build the runner images.
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: dev.Dockerfile
+    image: eagerminds-ci-cd-dev
+    working_dir: /src
+    environment:
+      # Tells the Makefile it already runs in this container.
+      CICD_DEV_CONTAINER: "1"
+    volumes:
+      - .:/src
+      - /var/run/docker.sock:/var/run/docker.sock

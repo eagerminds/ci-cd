@@ -1,0 +1,289 @@
+# Runner images in GHCR (ghcr.io/eagerminds/cicd-<tech>), for linux/amd64 and
+# linux/arm64:
+#
+#   main      <toolchain>-X.Y.Z-dev.N and the moving <toolchain>-dev, plus the git
+#             tag vX.Y.Z-dev.N, so a project can pin this development version
+#             (eagerminds/ci-cd/actions/cicd@vX.Y.Z-dev.N) to validate it
+#   tag v*    <toolchain>-X.Y.Z, -X.Y and -X (the version of the toolkit), and
+#             then the major tag vX of the action, which the release workflow
+#             leaves to this one: @vX never points to images not published yet
+#
+# Each platform is built on a runner of its architecture (nothing is emulated)
+# and pushed by digest; publish then publishes the tags for both platforms.
+#
+# A release is not built again when main already built its content: when the
+# tagged commit only differs from the latest development tag (vX.Y.Z-dev.N) in
+# paths-ignore (the version commit of `cicd release`), publish promotes the
+# images of that development version, rewriting only their version layer
+# (scripts/build-images.sh --promote). workflow_dispatch on the tag with
+# rebuild builds them from scratch instead (e.g. when the development images
+# were deleted).
+#
+# A push to main that only changes paths-ignore builds nothing: the images would
+# be the same as the latest development version. GitHub does not evaluate path
+# filters on tags, so every release runs. Keep paths-ignore the same as in
+# ci.yml.
+#
+# The packages are public (docs/adr/0007-visibilidad.md). GHCR creates each new
+# one private: make it public after its first publication, see
+# docs/actualizacion.md (Visibilidad del repositorio y de las imágenes).
+name: images
+
+on:
+  push:
+    branches: [main]
+    # Releases only: not the moving major tag (v1) nor the development tags.
+    tags: ['v*.*.*', '!v*-dev.*']
+    paths-ignore: [VERSION, CHANGELOG.md, README.md, SECURITY.md, 'docs/**']
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Release tag only - build the images instead of promoting the development ones
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      images: ${{ steps.images.outputs.images }}
+      promote: ${{ steps.promote.outputs.from }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the development tags, for the promotion
+      - uses: ./.github/actions/dev-container
+      - run: docker compose run --rm -T dev make check
+      # Dogfooding: X.Y.Z in the release tag, otherwise <next>-dev.<run number>.
+      - name: Version
+        id: version
+        run: echo "version=$(toolkit/bin/cicd version --tech generic)" >> "$GITHUB_OUTPUT"
+      # One job per image of images/matrix.txt and platform; the toolchains of
+      # the image build in parallel.
+      - name: Images
+        id: images
+        run: echo "images=$(awk '!/^#/ && NF { print $1 }' images/matrix.txt | sort -u | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+      # A release whose content main already built: the latest development tag
+      # before it (created only once every image of it was published) differs
+      # from it only in paths-ignore. Then from=X.Y.Z-dev.N, and nothing is built.
+      - name: Development version to promote
+        id: promote
+        if: github.ref_type == 'tag' && !inputs.rebuild
+        run: |
+          set -euo pipefail
+          ignored=(VERSION CHANGELOG.md README.md SECURITY.md docs)   # paths-ignore of on: push
+          dev="$(git describe --tags --abbrev=0 --match 'v*-dev.*' HEAD 2>/dev/null || true)"
+          if [[ -z "$dev" ]]; then
+            echo "::notice::No development tag before ${GITHUB_REF_NAME}: the images are built"
+            exit 0
+          fi
+          changed="$(git diff --name-only "$dev" HEAD -- . "${ignored[@]/#/:(exclude)}")"
+          if [[ -n "$changed" ]]; then
+            echo "::notice::${GITHUB_REF_NAME} changes $(wc -l <<< "$changed") file(s) since ${dev}: the images are built"
+            exit 0
+          fi
+          echo "::notice::${GITHUB_REF_NAME} promotes the images of ${dev}"
+          echo "from=${dev#v}" >> "$GITHUB_OUTPUT"
+
+  images:
+    # On a runner of each architecture: emulated with QEMU, arm64 was ten times
+    # slower (the PHP extensions took more than 1.5 h to compile). The images
+    # are pushed by digest, without tags, until publish.
+    name: images (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: check
+    if: needs.check.outputs.promote == ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.check.outputs.images) }}
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      # The runner keeps about 20 GB free and the toolchains of an image build
+      # in parallel: not enough (the first run ran out of disk). Removes SDKs of
+      # the runner these builds do not use, in the background: it takes up to 3
+      # minutes on amd64, while the builds only fill the disk when they rebuild
+      # layers, after downloading their base images (with every layer in the
+      # cache they hardly use it). When the runner has a temporary disk (/mnt)
+      # with more free space than /, moves Docker there. Before buildx, which
+      # starts a container.
+      - name: Disk for the builds
+        run: |
+          # Detached and without the output of the step, so that the step does not
+          # wait for it; the end of the job stops it if it is still running.
+          sudo setsid rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            </dev/null >/dev/null 2>&1 &
+          docker image prune -af >/dev/null
+          avail() { df --output=avail -k "$1" | tail -n 1; }
+          if mountpoint -q /mnt && (( $(avail /mnt) > $(avail /) )); then
+            sudo systemctl stop docker.socket docker
+            cfg=/etc/docker/daemon.json
+            { sudo cat "$cfg" 2>/dev/null || echo '{}'; } | jq '. + {"data-root": "/mnt/docker"}' | sudo tee "$cfg.new" >/dev/null
+            sudo mv "$cfg.new" "$cfg"
+            sudo mkdir -p /mnt/docker
+            sudo systemctl start docker
+            echo "Docker in /mnt/docker"
+          fi
+          df -h / /mnt
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ${{ matrix.image }} for ${{ matrix.arch }}
+        # On the runner, not in the development container: buildx needs the
+        # builder set up above. The images published by the previous run are the
+        # cache of this one (inline cache, after the login above): unchanged
+        # layers are neither rebuilt, downloaded nor uploaded. Every 5 minutes
+        # the log shows the step each build is in; the full logs are an artifact
+        # of the run.
+        env:
+          CICD_IMAGES_VERSION: ${{ needs.check.outputs.version }}
+          # Swift toolchains are several GB each: fewer at a time.
+          CICD_IMAGES_JOBS: ${{ matrix.image == 'swift' && '2' || '4' }}
+          # After each image, the build cache is trimmed to this size.
+          CICD_IMAGES_PRUNE_TO: 15gb
+        run: >-
+          scripts/build-images.sh --push --filter "${{ matrix.image }}"
+          --platforms "linux/${{ matrix.arch }}" --digests build/digests
+      # Also after a failure: the toolchains that were pushed are published.
+      - name: Digests
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: build/digests
+          if-no-files-found: ignore
+          retention-days: 1
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.image }}-${{ matrix.arch }}
+          path: build/images
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    # The tags of every image, as one manifest for both platforms. Also when a
+    # build failed: the toolchains pushed for both platforms are published, and
+    # the rest fail here (so dev-tag does not run). A promoted release publishes
+    # the development images with the version of the release instead.
+    needs: [check, images]
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        if: needs.check.outputs.promote == ''
+        with:
+          pattern: digests-*
+          path: build/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tags
+        if: needs.check.outputs.promote == ''
+        env:
+          CICD_IMAGES_VERSION: ${{ needs.check.outputs.version }}
+        run: mkdir -p build/digests && scripts/build-images.sh --merge build/digests
+      - name: Promote ${{ needs.check.outputs.promote }}
+        if: needs.check.outputs.promote != ''
+        env:
+          PROMOTE: ${{ needs.check.outputs.promote }}
+          # Only the version layer is new: the network, not the runner, limits it.
+          CICD_IMAGES_JOBS: '8'
+        run: scripts/build-images.sh --promote "$PROMOTE"
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-publish
+          path: build/images
+          if-no-files-found: ignore
+          retention-days: 7
+
+  dev-tag:
+    # Created once every image is published. Pushed with the GITHUB_TOKEN, so it
+    # does not trigger workflows; a re-run finds the tag and skips it.
+    needs: [check, publish]
+    # Explicit: images is skipped in a promotion, and GitHub skips the jobs after
+    # a skipped one unless their condition says otherwise.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag v${{ needs.check.outputs.version }}
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          if [[ -n "$(git ls-remote --tags origin "refs/tags/${tag}")" ]]; then
+            echo "${tag} already exists"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "Development version ${VERSION}" \
+            -m "Images: ghcr.io/eagerminds/cicd-<image>:<toolchain>-${VERSION}" \
+            -m "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          git push origin "refs/tags/${tag}"
+
+  major-tag:
+    # Moves the major tag of the action (v1) to the release once every image of
+    # it is published. Only from the latest release of that major: rebuilding an
+    # older tag leaves it where it is. Pushed with the GITHUB_TOKEN, so it does
+    # not trigger workflows.
+    needs: [check, publish]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Move the major tag
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v${VERSION}" ]]; then
+            echo "::error::${GITHUB_REF_NAME} is not the release of VERSION (${VERSION})"
+            exit 1
+          fi
+          major="v${VERSION%%.*}"
+          git fetch --tags --force --quiet origin
+          latest="$(git tag -l "${major}.*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          if [[ "$latest" != "v${VERSION}" ]]; then
+            echo "::notice::${major} stays on ${latest}, the latest release of that major"
+            exit 0
+          fi
+          git tag -f "$major" "v${VERSION}^{commit}"
+          git push -f origin "refs/tags/${major}"
+          echo "${major} -> v${VERSION} ($(git rev-parse --short "v${VERSION}^{commit}"))"
