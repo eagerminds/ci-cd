@@ -1,11 +1,16 @@
 # Keeps the actions used by this repository up to date, including those
 # pinned by commit SHA (Dependabot updates the SHA and the version comment).
+# Commit messages follow Conventional Commits: build(deps): / build(deps-dev): / ci(deps):.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directories: ["/", "/actions/cicd", "/.github/actions/*"]
     schedule:
       interval: weekly
+    commit-message:
+      prefix: ci
+      prefix-development: ci
+      include: scope
     groups:
       actions:
         patterns: ["*"]
